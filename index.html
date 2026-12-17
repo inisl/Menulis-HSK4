@@ -3036,7 +3036,8 @@
       selectedCategory: "all",
       recapRecords: JSON.parse(SafeStorage.get("hsk4_recap_v1", "[]")),
       bestScores: JSON.parse(SafeStorage.get("hsk4_best_scores", "{}")),
-      lastGradeResult: null
+      lastGradeResult: null,
+      rejectsByChar: {}
     };
 
     const I18N = {
@@ -3104,7 +3105,8 @@
         feedbackS: "Luar biasa! Proporsi dan urutan goresan sangat presisi.",
         feedbackA: "Bagus sekali! Alur tarikan kuas sudah rapi dan seimbang.",
         feedbackB: "Cukup baik! Perhatikan panjang dan sudut setiap goresan.",
-        feedbackC: "Terus berlatih! Gunakan Lihat Urutan untuk memeriksa alur tarikan."
+        feedbackC: "Terus berlatih! Gunakan Lihat Urutan untuk memeriksa alur tarikan.",
+        feedbackD: "Belum sesuai. Ikuti posisi, arah, dan urutan tiap goresan pada panduan."
       },
       en: {
         backLevels: "← <span class=\"lvl-long\">All </span>Levels",
@@ -3170,7 +3172,8 @@
         feedbackS: "Outstanding! Stroke order and proportions are highly accurate.",
         feedbackA: "Great job! Your brush strokes look balanced and neat.",
         feedbackB: "Good effort! Pay closer attention to stroke angles and length.",
-        feedbackC: "Keep practicing! Tap Stroke Order to review the proper sequence."
+        feedbackC: "Keep practicing! Tap Stroke Order to review the proper sequence.",
+        feedbackD: "Not matching yet. Follow the position, direction and order of each stroke in the guide."
       }
     };
 
@@ -3835,6 +3838,7 @@
                 }, 420);
               }
             } else {
+              state.rejectsByChar[state.charIdx] = (state.rejectsByChar[state.charIdx] || 0) + 1;
               showToast(state.lang === "id" ? "Ikuti titik awal & arah panah merah" : "Follow the start dot & red arrow");
             }
           }
@@ -3948,6 +3952,7 @@
     }
 
     function clearCurrentChar() {
+      delete state.rejectsByChar[state.charIdx];
       completedStrokes = [];
       activeStrokePoints = [];
       rawUserStrokes = [];
@@ -4020,7 +4025,7 @@
     }
 
     function buildFinalComparisonSnapshots() {
-      recordCurrentCharStrokes();
+      if (rawUserStrokes.length > 0) recordCurrentCharStrokes();
       const count = state.charList.length;
       const cellSize = 128;
 
@@ -4059,25 +4064,120 @@
     /* =========================================================================
        8. PENILAIAN OTOMATIS & SHEET REKAP (.CSV)
        ========================================================================= */
+    /* ===== PENILAIAN BENTUK GORESAN (dibandingkan dengan median huruf standar) ===== */
+    function resampleStroke(pts, n = 32) {
+      const cum = [0];
+      for (let i = 1; i < pts.length; i++) {
+        cum.push(cum[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y));
+      }
+      const total = cum[cum.length - 1];
+      const out = [];
+      let j = 1;
+      for (let k = 0; k < n; k++) {
+        const d = total * k / (n - 1);
+        while (j < pts.length - 1 && cum[j] < d) j++;
+        const a = pts[j - 1], b = pts[j] || a;
+        const seg = (cum[j] || 0) - cum[j - 1];
+        const r = seg > 0 ? Math.min(1, Math.max(0, (d - cum[j - 1]) / seg)) : 0;
+        out.push({ x: a.x + (b.x - a.x) * r, y: a.y + (b.y - a.y) * r });
+      }
+      return { pts: out, len: total };
+    }
+
+    // 1 bila kesalahan <= good, 0 bila >= bad
+    function errorToScore(err, good, bad) {
+      return Math.max(0, Math.min(1, (bad - err) / (bad - good)));
+    }
+
+    // user & ref: titik dalam satuan papan (0..1). Hasil 0..1
+    function scoreOneStroke(user, ref) {
+      const u = resampleStroke(user), r = resampleStroke(ref);
+      const n = u.pts.length;
+      const mean = list => ({
+        x: list.reduce((s, p) => s + p.x, 0) / list.length,
+        y: list.reduce((s, p) => s + p.y, 0) / list.length
+      });
+      const cu = mean(u.pts), cr = mean(r.pts);
+      let pos = 0, shape = 0, turn = 0;
+      for (let i = 0; i < n; i++) {
+        const a = u.pts[i], b = r.pts[i];
+        pos += Math.hypot(a.x - b.x, a.y - b.y);
+        shape += Math.hypot((a.x - cu.x) - (b.x - cr.x), (a.y - cu.y) - (b.y - cr.y));
+      }
+      for (let i = 0; i < n - 3; i++) {
+        const du = Math.atan2(u.pts[i + 3].y - u.pts[i].y, u.pts[i + 3].x - u.pts[i].x);
+        const dr = Math.atan2(r.pts[i + 3].y - r.pts[i].y, r.pts[i + 3].x - r.pts[i].x);
+        turn += Math.abs(Math.atan2(Math.sin(du - dr), Math.cos(du - dr)));
+      }
+      const parts = [
+        errorToScore(pos / n, 0.045, 0.17),
+        errorToScore(shape / n / Math.max(0.12, r.len), 0.08, 0.32),
+        errorToScore(Math.abs(Math.log(Math.max(0.01, u.len) / Math.max(0.01, r.len))), 0.22, 0.85),
+        errorToScore(turn / (n - 3), 0.3, 1.1)
+      ];
+      const avg = parts.reduce((s, v) => s + v, 0) / parts.length;
+      // Satu aspek yang sangat meleset ikut menjatuhkan nilai goresan
+      return 0.5 * avg + 0.5 * Math.min(...parts);
+    }
+
+    // Nilai satu karakter (0..100): goresan kurang/lebih dan urutan salah ikut mengurangi
+    function scoreCharacter(userStrokes, refStrokes, rejected = 0) {
+      if (!userStrokes.length) return 0;
+      const pairs = [];
+      userStrokes.forEach((u, i) => refStrokes.forEach((r, j) => {
+        const s = scoreOneStroke(u, r) * (i === j ? 1 : 0.6);
+        pairs.push({ i, j, s });
+      }));
+      pairs.sort((a, b) => b.s - a.s);
+      const usedUser = new Set(), usedRef = new Set();
+      let sum = 0;
+      pairs.forEach(p => {
+        if (usedUser.has(p.i) || usedRef.has(p.j)) return;
+        usedUser.add(p.i);
+        usedRef.add(p.j);
+        sum += p.s;
+      });
+      const raw = 100 * sum / Math.max(userStrokes.length, refStrokes.length);
+      return Math.max(0, raw - Math.min(20, rejected * 3));
+    }
+
     function finishAndGrade() {
       const t = I18N[state.lang];
-      const totalTargetStrokes = currentVectorData ? currentVectorData.strokes.length : 4;
-      const ratio = Math.min(1, completedStrokes.length / Math.max(1, totalTargetStrokes));
+      if (rawUserStrokes.length > 0) recordCurrentCharStrokes();
+      const chars = state.charList.map((ch, i) => ({
+        ch,
+        strokes: state.charSnapshots[i] ? state.charSnapshots[i].strokes : [],
+        rejected: state.rejectsByChar[i] || 0
+      }));
+      const boardSize = drawCanvas.getBoundingClientRect().width || 340;
 
-      if (ratio === 0 && Object.keys(state.charSnapshots).length === 0) {
-        showToast(state.lang === "id" ? "Silakan tulis goresan terlebih dahulu" : "Please write strokes on the board first");
+      if (chars.every(c => c.strokes.length === 0)) {
+        showToast(state.lang === "id" ? "Silakan tulis goresan di papan terlebih dahulu" : "Please write strokes on the board first");
         return;
       }
 
-      const modeBonus = state.writingMode === "recall" ? 4 : 0;
-      const rawScore = Math.round(68 + ratio * 28 + modeBonus + (Math.random() * 3));
-      const score = Math.min(100, Math.max(65, rawScore));
+      // Tanpa data goresan standar tulisan tidak bisa dinilai secara jujur
+      const noData = chars.some(c => c.strokes.length > 0 && (!VECTOR_CACHE[c.ch] || VECTOR_CACHE[c.ch].isFallback));
+      if (noData) {
+        showToast(state.lang === "id" ? "Data goresan belum termuat, nilai belum bisa dihitung. Cek koneksi." : "Stroke data not loaded, cannot grade yet. Check your connection.");
+        return;
+      }
 
-      let grade = "C";
-      let feedback = t.feedbackC;
-      if (score >= 93) { grade = "S"; feedback = t.feedbackS; }
-      else if (score >= 85) { grade = "A"; feedback = t.feedbackA; }
-      else if (score >= 76) { grade = "B"; feedback = t.feedbackB; }
+      // Karakter yang belum ditulis bernilai 0
+      const total = chars.reduce((sum, c) => {
+        if (c.strokes.length === 0) return sum;
+        const user = c.strokes.map(st => st.map(pt => ({ x: pt.x / boardSize, y: pt.y / boardSize })));
+        const ref = VECTOR_CACHE[c.ch].medians.map(m => m.map(pt => mapHanziPoint(pt, 1)));
+        return sum + scoreCharacter(user, ref, c.rejected);
+      }, 0);
+      const score = Math.round(total / chars.length);
+
+      let grade = "D";
+      let feedback = t.feedbackD;
+      if (score >= 90) { grade = "S"; feedback = t.feedbackS; }
+      else if (score >= 80) { grade = "A"; feedback = t.feedbackA; }
+      else if (score >= 65) { grade = "B"; feedback = t.feedbackB; }
+      else if (score >= 45) { grade = "C"; feedback = t.feedbackC; }
 
       const { userSnapshotUrl, standardSnapshotUrl } = buildFinalComparisonSnapshots();
       const itemKey = state.practiceType === "word"
@@ -4294,6 +4394,7 @@
       state.charList = extractHanziChars(word.hanzi);
       state.charIdx = 0;
       state.charSnapshots = {};
+      state.rejectsByChar = {};
       completedStrokes = [];
       activeStrokePoints = [];
       rawUserStrokes = [];
@@ -4325,6 +4426,7 @@
       state.charList = extractHanziChars(sentObj.hanzi);
       state.charIdx = 0;
       state.charSnapshots = {};
+      state.rejectsByChar = {};
       completedStrokes = [];
       activeStrokePoints = [];
       rawUserStrokes = [];
@@ -4622,7 +4724,7 @@
             return `<span class="px-2 py-0.5 rounded-md text-[10px] font-semibold theme-subtle" style="color: var(--text-muted);">${seg} · HSK 1</span>`;
           }).join("");
 
-        const encodedSent = encodeURIComponent(JSON.stringify(s));
+        const encodedSent = encodeURIComponent(JSON.stringify(s)).replace(/'/g, "%27");
 
         return `
           <div class="theme-card rounded-2xl p-4 shadow-2xs flex flex-col justify-between gap-3">
